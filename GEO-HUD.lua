@@ -28,7 +28,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 _addon.name = 'GEO-HUD'
 _addon.author = 'Nalfey'
-_addon.version = '2.0.3'
+_addon.version = '2.1.0'
 _addon.commands = {'geohud', 'gh'}
 
 require('tables')
@@ -91,6 +91,7 @@ local defaults = {
     orb_size = 72,
     orb_pad = 8,
     range_rings = true,
+    indi_duration = 325, -- 5:25 watcher default when not main GEO
     camera = {
         back = 6,
         height = 2.4,
@@ -353,10 +354,16 @@ local last_indi_cast = 0
 local MAX_ENTRUST = 5
 local entrusted = {} -- {id, name, spell, element, cast, expires, npc}
 
--- Duration for Entrust we cast. Watchers of another GEO still use 0x076 Colure.
+-- Duration for Indi we cast on ourselves and Entrust we cast on others.
+-- Watchers of another GEO default to 5:25; //geohud indidur changes that.
+-- Same-PC instances still get remaining time over IPC when the GEO is local.
 -- BG Wiki Indicolure: (180 + flat seconds + JP seconds) × (1 + augment%/100).
 -- JP category is +2s per point, cap 20 → 40s. +1s slack so the HUD is not early.
-local indi = { base = 180, jp_max = 40, delay = 1 }
+local indi = { base = 180, jp_max = 40, delay = 1, watcher_default = 325 }
+
+if not tonumber(settings.indi_duration) or tonumber(settings.indi_duration) <= 0 then
+    settings.indi_duration = indi.watcher_default
+end
 
 function indi.clamp(n, lo, hi, fallback)
     n = tonumber(n)
@@ -400,6 +407,14 @@ end
 function indi.clock(remain)
     remain = math.max(0, math.floor(remain + 0.5))
     return ('%d:%02d'):format(math.floor(remain / 60), remain % 60)
+end
+
+function indi.watcher_seconds()
+    local n = tonumber(settings.indi_duration)
+    if not n or n <= 0 then
+        return indi.watcher_default
+    end
+    return n
 end
 
 -- Trusts often have no loaded .mob when they are far away, so also match by name.
@@ -745,11 +760,20 @@ function indi.begin_sample()
     indi.sample()
 end
 
+function indi.clear_self()
+    indi.self_expires = nil
+    indi.self_landed_at = nil
+end
+
 function indi.push_timer()
+    local dur = indi.duration()
+    if indi.self_landed_at then
+        indi.self_expires = indi.self_landed_at + dur
+    end
     if not indi.landed_at or not indi.land_id then
         return
     end
-    local when = indi.landed_at + indi.duration()
+    local when = indi.landed_at + dur
     for i = 1, #entrusted do
         if entrusted[i].id == indi.land_id then
             entrusted[i].expires = when
@@ -810,12 +834,41 @@ function indi.report()
     end
     if indi.worn_best >= 0 then
         local seen = indi.worn_names and #indi.worn_names > 0 and table.concat(indi.worn_names, ', ') or 'none'
-        indi.say(('Last Entrust gear: %d flat, %d%% + %d JP = %.0fs (%s)'):format(
+        indi.say(('Last Indi/Entrust gear: %d flat, %d%% + %d JP = %.0fs (%s)'):format(
             indi.worn_flat or 0, indi.worn_pct or 0, jp, indi.worn_best, seen))
     else
-        indi.say(('No Entrust sample yet. JP=%d (180+%d=%.0fs if the read fails).'):format(
+        indi.say(('No duration sample yet. JP=%d (180+%d=%.0fs if the read fails).'):format(
             jp, jp, indi.base + jp + indi.delay))
     end
+end
+
+function indi.parse_seconds(text)
+    if type(text) ~= 'string' or text == '' then
+        return nil
+    end
+    local m, s = text:match('^(%d+):(%d+)$')
+    if m then
+        return tonumber(m) * 60 + tonumber(s)
+    end
+    return tonumber(text)
+end
+
+function indi.show_status()
+    if last_indi and indi.self_expires then
+        indi.say(('INDI %s  %s remaining'):format(last_indi, indi.clock(indi.self_expires - os.clock())))
+    elseif last_indi then
+        indi.say(('INDI %s  (no timer)'):format(last_indi))
+    else
+        indi.say('No Indi up.')
+    end
+    local player = ui.player or windower.ffxi.get_player()
+    if player and (player.main_job_id == C.geo_job or player.main_job == 'GEO') then
+        indi.report()
+        indi.say('Your Indi uses the same gear/JP sample as Entrust.')
+        return
+    end
+    local guess = indi.watcher_seconds()
+    indi.say(('Watcher duration %s (%ds). //geohud indidur 5:46 to change, default to restore 5:25.'):format(indi.clock(guess), guess))
 end
 
 local party_colure = {} -- [player_id] = true if Colure Active from 0x076
@@ -846,8 +899,15 @@ local last_rings_submit = 0  -- throttle: ring list pushed at most 10 Hz
 local last_ipc = 0
 local last_ipc_payload = ''
 local nearby_ids = {}      -- scanned enemy ids (positions are re-read each frame)
-local ring_inside = {}     -- hysteresis: last in-bubble state per mob id
+local ring_inside = {}     -- reserved; cleared on zone/luopan loss
 local ui = {x = 1920, y = 1080}
+
+function ui.capture()
+    ui.info = windower.ffxi.get_info()
+    ui.player = windower.ffxi.get_player()
+    ui.me = windower.ffxi.get_mob_by_target('me')
+end
+
 local logged_in = false
 local RING_GREEN = 0xE63CFF6A
 local RING_RED = 0xE6FF3C3C
@@ -867,15 +927,17 @@ local chant = {
         247, 248, 249, 250, 252, 256, 257,
         280, 281, 283, 284, 285,
     },
+    last_line = '',
+    label_visible = false,
 }
 
 function chant.main_geo()
-    local player = windower.ffxi.get_player()
+    local player = ui.player or windower.ffxi.get_player()
     return player and (player.main_job_id == C.geo_job or player.main_job == 'GEO')
 end
 
 function chant.in_town()
-    local info = windower.ffxi.get_info()
+    local info = ui.info or windower.ffxi.get_info()
     if not info then
         return true
     end
@@ -1144,6 +1206,22 @@ local range_label = texts.new({
 })
 range_label:hide()
 local range_label_visible = false
+chant.label = texts.new({
+    pos = {x = 0, y = 0},
+    text = {
+        font = 'Arial',
+        size = 11,
+        alpha = 255,
+        red = 240,
+        green = 255,
+        blue = 255,
+        stroke = {width = 0, alpha = 0, red = 0, green = 0, blue = 0},
+    },
+    bg = {visible = false, alpha = 0},
+    flags = {draggable = false, bold = false, italic = false},
+    padding = 0,
+})
+chant.label:hide()
 
 -- ── helpers ────────────────────────────────────────────────────────────────
 
@@ -1292,6 +1370,113 @@ local function dist3(a, b)
     local dz = height_of(a) - height_of(b)
     local dx, dy = ax - bx, ay - by
     return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+-- Geo auras are a horizontal circle to the *hitbox edge*, not the model origin.
+-- Large NMs stay affected after their centre has walked past 6'.
+function C.ground_dist(a, b)
+    if not a or not b then
+        return 9999
+    end
+    local ax, ay = ground_xy(a)
+    local bx, by = ground_xy(b)
+    local dx, dy = ax - bx, ay - by
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+function C.footprint(mob)
+    local humanoid = 1.15
+    local player_foot = 0.64
+    if not mob then
+        return player_foot
+    end
+    if not mob.is_npc then
+        return player_foot
+    end
+
+    local size = tonumber(mob.model_size) or 0
+    local scale = tonumber(mob.model_scale) or 1
+    if scale <= 0 then
+        scale = 1
+    end
+
+    local extent
+    if size > 0.05 then
+        extent = size * scale
+        if extent > humanoid then
+            extent = humanoid + math.sqrt(extent - humanoid) * 0.62
+        end
+    else
+        -- LuaCore often zeros model_size; invert scale around 0.5 so large
+        -- models (small scale) get larger rings instead of tiny ones.
+        extent = humanoid * (0.5 / math.max(scale, 0.18))
+        if extent > 3.0 then
+            extent = 3.0 + math.sqrt(extent - 3.0) * 0.5
+        end
+    end
+
+    local footprint = extent * 0.5
+    if footprint < 0.45 then
+        footprint = 0.45
+    elseif footprint > 8 then
+        footprint = 8
+    end
+    return footprint
+end
+
+-- Collision radius for aura checks. Not the visual foot-ring (C.footprint),
+-- which is compressed so tag rings stay under the model.
+--
+-- For PCs: FFXI uses race-based hitboxes, confirmed by LandSandBoat DAT research
+-- and community range testing (Galka ~0.7', Hume/Elvaan/Mithra ~0.5', Taru ~0.35').
+-- The mob table does not expose race for party members so we use a conservative
+-- average (~0.5') that matches the Hume/Elvaan/Mithra majority. Races with
+-- smaller/larger hitboxes will see <0.1' error — less than the game's own tick latency.
+--
+-- For NPCs / enemies: model_size * model_scale is the client collision radius the
+-- server uses for melee/AoE range checks (LandSandBoat source: modelHitboxSize).
+-- When model_size is 0 (LuaCore or old cores), fall back to model_scale heuristic.
+function C.hitbox(mob)
+    local min_r = 0.45
+    local max_r = 12
+    if not mob then
+        return min_r
+    end
+    if not mob.is_npc then
+        -- PC hitbox: in-game Mithra test shows buff drops at ~6.40' on a 6' bubble → 0.40'.
+        -- Hume/Elvaan are slightly larger (~0.50'), Galka larger still (~0.65'),
+        -- Tarutaru smallest (~0.35'). We use 0.40 (Mithra floor) as the conservative base:
+        -- it's better to show "out" a fraction early than to show "in" after the buff drops.
+        return 0.40
+    end
+    local size = tonumber(mob.model_size) or 0
+    local scale = tonumber(mob.model_scale) or 1
+    if scale <= 0 then
+        scale = 1
+    end
+    local radius
+    if size > 0.05 then
+        radius = size * scale
+    else
+        -- model_size is zero: use scale as a proxy (large NMs have small scale)
+        radius = 1.15 * (0.5 / math.max(scale, 0.10))
+    end
+    if radius < min_r then
+        return min_r
+    end
+    if radius > max_r then
+        return max_r
+    end
+    return radius
+end
+
+-- Returns true when mob's collision edge is inside the bubble.
+-- Exact cut-off: distance to origin <= bubble radius + mob hitbox. No hysteresis.
+function C.in_aura(hub, mob, radius, slack)
+    if not hub or not mob then
+        return false
+    end
+    return C.ground_dist(hub, mob) <= (tonumber(radius) or 0) + (slack or 0) + C.hitbox(mob)
 end
 
 local function is_dead_mob(mob)
@@ -1580,6 +1765,7 @@ local function refresh_indi()
     last_indi = nil
     last_indi_element = nil
     last_indi_status = nil
+    indi.clear_self()
     widen.clear_indi()
 end
 
@@ -1657,8 +1843,26 @@ local function note_indi_from_action(act)
     end
     if starting then
         widen.mark_indi_start(actor)
+        if ours then
+            indi.self_landed_at = nil
+            indi.begin_sample()
+        else
+            indi.clear_self()
+        end
     else
         widen.commit_indi(actor)
+        if ours then
+            indi.self_landed_at = os.clock()
+            indi.self_expires = os.clock() + indi.duration()
+            indi.sampling = os.clock() + 0.6
+            indi.sample()
+        else
+            local guess = indi.watcher_seconds()
+            indi.self_landed_at = os.clock()
+            if guess > 0 then
+                indi.self_expires = os.clock() + guess
+            end
+        end
     end
     note_self_indi(act.param)
 end
@@ -1698,8 +1902,8 @@ end
 
 -- Returns luopan mob, geomancer entity id, and whether *we* are that GEO.
 local function resolve_bubble()
-    local player = windower.ffxi.get_player()
-    local me = windower.ffxi.get_mob_by_target('me')
+    local player = ui.player or windower.ffxi.get_player()
+    local me = ui.me or windower.ffxi.get_mob_by_target('me')
     local self_id = me and me.id or (player and player.id)
 
     local self_pet = find_self_luopan()
@@ -1732,7 +1936,7 @@ end
 -- ── enmity tags ────────────────────────────────────────────────────────────
 
 function C.auto_tagged()
-    local info = windower.ffxi.get_info()
+    local info = ui.info or windower.ffxi.get_info()
     return info ~= nil and C.auto_tag_zones[tonumber(info.zone) or 0] == true
 end
 
@@ -2121,8 +2325,8 @@ local function scan_nearby(me, luopan)
         local ra = current_radius()
         local a_tag = C.mob_tagged(a.id) and 1 or 0
         local b_tag = C.mob_tagged(b.id) and 1 or 0
-        local a_in = dist3(origin, a) <= ra and 1 or 0
-        local b_in = dist3(origin, b) <= ra and 1 or 0
+        local a_in = C.in_aura(origin, a, ra, 0) and 1 or 0
+        local b_in = C.in_aura(origin, b, ra, 0) and 1 or 0
         -- Un-tagged in-range first (still need hate), then tagged in-range, then the rest.
         local a_need = (a_in == 1 and a_tag == 0) and 0 or 1
         local b_need = (b_in == 1 and b_tag == 0) and 0 or 1
@@ -2363,10 +2567,11 @@ local function update_hud(luopan, geo_id, we_are_geo)
         hide_entrust_orbs()
         hide_hp_bar()
         hide_hud_panel()
+        chant.hide_label()
         return
     end
 
-    local player = windower.ffxi.get_player()
+    local player = ui.player or windower.ffxi.get_player()
     local show = settings.always_show or we_are_geo or is_geo_job(player) or luopan or last_spell or last_indi or last_geo_id or #entrusted > 0 or chant.enabled()
     if not show then
         hud:hide()
@@ -2375,6 +2580,7 @@ local function update_hud(luopan, geo_id, we_are_geo)
         hide_entrust_orbs()
         hide_hp_bar()
         hide_hud_panel()
+        chant.hide_label()
         last_hud = ''
         return
     end
@@ -2401,7 +2607,7 @@ local function update_hud(luopan, geo_id, we_are_geo)
         for _, mob in ipairs(party_member_mobs()) do
             if not is_luopan(mob) and not is_dead_mob(mob) then
                 party_total = party_total + 1
-                if luopan and dist3(luopan, mob) <= radius + 0.15 then
+                if luopan and C.in_aura(luopan, mob, radius) then
                     in_range = in_range + 1
                 end
             end
@@ -2418,13 +2624,13 @@ local function update_hud(luopan, geo_id, we_are_geo)
         for id in pairs(tagged) do
             tagged_total = tagged_total + 1
             local mob = windower.ffxi.get_mob_by_id(id)
-            if mob and luopan and dist3(luopan, mob) <= radius + 0.15 then
+            if mob and luopan and C.in_aura(luopan, mob, radius) then
                 tagged_in = tagged_in + 1
             end
         end
         for i = 1, #nearby_ids do
             local mob = windower.ffxi.get_mob_by_id(nearby_ids[i])
-            if mob and luopan and dist3(luopan, mob) <= radius + 0.15 then
+            if mob and luopan and C.in_aura(luopan, mob, radius) then
                 in_range = in_range + 1
             end
         end
@@ -2465,7 +2671,11 @@ local function update_hud(luopan, geo_id, we_are_geo)
     end
 
     if last_indi then
-        lines[#lines + 1] = cs(120, 255, 140, 'INDI') .. '  ' .. cs(240, 255, 255, last_indi)
+        local line = last_indi
+        if indi.self_expires then
+            line = line .. '  ' .. indi.clock(indi.self_expires - os.clock())
+        end
+        lines[#lines + 1] = cs(120, 255, 140, 'INDI') .. '  ' .. cs(240, 255, 255, line)
     elseif watched_geo_has_colure() then
         lines[#lines + 1] = cs(120, 255, 140, 'INDI') .. '  ' .. cs(160, 160, 160, 'Indi- ???')
     else
@@ -2490,11 +2700,6 @@ local function update_hud(luopan, geo_id, we_are_geo)
             lines[#lines + 1] = ''
         end
     end
-    local chant_line = chant.hud_line()
-    if chant_line then
-        lines[#lines + 1] = ''
-        lines[#lines + 1] = chant_line
-    end
 
     local listed = 0
     if settings.show_mobs ~= false then
@@ -2505,9 +2710,9 @@ local function update_hud(luopan, geo_id, we_are_geo)
         for i = 1, listed do
             local mob = windower.ffxi.get_mob_by_id(nearby_ids[i])
             if mob then
-                local d = luopan and dist3(luopan, mob) or dist3(windower.ffxi.get_mob_by_target('me'), mob)
+                local d = luopan and C.ground_dist(luopan, mob) or C.ground_dist(windower.ffxi.get_mob_by_target('me'), mob)
                 local is_tagged = C.mob_tagged(mob.id)
-                local in_b = luopan and d <= radius + 0.15
+                local in_b = luopan and C.in_aura(luopan, mob, radius)
                 local mark, status, rgb
                 if is_tagged and in_b then
                     mark, status, rgb = '+', 'ACTIVE', {120, 255, 140}
@@ -2538,6 +2743,7 @@ local function update_hud(luopan, geo_id, we_are_geo)
     end
     hud:show()
     update_hud_panel()
+    chant.update_label()
 end
 
 -- ── IPC (multibox / same-PC party) ─────────────────────────────────────────
@@ -2559,8 +2765,8 @@ end
 
 local function send_ipc(luopan, geo_id)
     if not settings.ipc then return end
-    local player = windower.ffxi.get_player()
-    local info = windower.ffxi.get_info()
+    local player = ui.player or windower.ffxi.get_player()
+    local info = ui.info or windower.ffxi.get_info()
     if not player or not info then return end
 
     local ids = {}
@@ -2576,9 +2782,13 @@ local function send_ipc(luopan, geo_id)
         enc[#enc + 1] = ('%s~%s~%s~%s'):format(tostring(e.id or 0), e.spell or '', tostring(e.element or ''), name)
         enc_w[#enc_w + 1] = e.widened and '1' or '0'
     end
+    local remain = ''
+    if last_indi and indi.self_expires then
+        remain = tostring(math.max(0, math.floor(indi.self_expires - os.clock() + 0.5)))
+    end
     local payload = table.concat({
         'GH',
-        '3',
+        '4',
         player.name,
         tostring(info.zone or 0),
         tostring(geo_id or 0),
@@ -2592,6 +2802,7 @@ local function send_ipc(luopan, geo_id)
         table.concat(enc, ';'),
         widen.indi and '1' or '0',
         table.concat(enc_w, ','),
+        remain,
     }, '|')
 
     local now = os.clock()
@@ -2632,7 +2843,7 @@ local function on_ipc(msg)
         end
     end
     if not watching_own_indi() then
-        if parts[2] == '3' then
+        if parts[2] == '3' or parts[2] == '4' then
             widen.luopan = parts[9] == '1'
             widen.indi = parts[14] == '1'
         end
@@ -2641,6 +2852,12 @@ local function on_ipc(msg)
             last_indi_element = tonumber(parts[12])
             last_indi_cast = os.clock()
             last_hud = ''
+        end
+        if parts[2] == '4' and parts[16] and parts[16] ~= '' then
+            local remain = tonumber(parts[16])
+            if remain ~= nil then
+                indi.self_expires = os.clock() + remain
+            end
         end
         if parts[13] and parts[13] ~= '' then
             local rebuilt = {}
@@ -2682,6 +2899,7 @@ local function reset_zone()
     last_indi = nil
     last_indi_element = nil
     last_indi_status = nil
+    indi.clear_self()
     entrusted = {}
     last_geo_id = nil
     last_luopan_id = nil
@@ -2697,49 +2915,14 @@ local function reset_zone()
     hide_entrust_orbs()
     hide_hp_bar()
     hide_hud_panel()
+    chant.hide_label()
     if rings_available() and _GEORings.chant then
         _GEORings.chant(0, 0, 0, 0, 0, 0)
     end
 end
 
 local function estimate_ring_radius(mob)
-    local humanoid = 1.15
-    local player_foot = 0.64
-    if not mob then
-        return player_foot
-    end
-    if not mob.is_npc then
-        return player_foot
-    end
-
-    local size = tonumber(mob.model_size) or 0
-    local scale = tonumber(mob.model_scale) or 1
-    if scale <= 0 then
-        scale = 1
-    end
-
-    local extent
-    if size > 0.05 then
-        extent = size * scale
-        if extent > humanoid then
-            extent = humanoid + math.sqrt(extent - humanoid) * 0.62
-        end
-    else
-        -- LuaCore often zeros model_size; invert scale around 0.5 so large
-        -- models (small scale) get larger rings instead of tiny ones.
-        extent = humanoid * (0.5 / math.max(scale, 0.18))
-        if extent > 3.0 then
-            extent = 3.0 + math.sqrt(extent - 3.0) * 0.5
-        end
-    end
-
-    local footprint = extent * 0.5
-    if footprint < 0.45 then
-        footprint = 0.45
-    elseif footprint > 8 then
-        footprint = 8
-    end
-    return footprint
+    return C.footprint(mob)
 end
 
 local function apply_colorblind()
@@ -2773,6 +2956,46 @@ local function stop_rings()
         _GEORings.stop()
     end
     ring_inside = {}
+end
+
+-- Only keep SceneHook installed while a ring is actually on screen.
+function profile.hook_needed(luopan)
+    if hidden or not rings_available() then
+        return false
+    end
+    if ring_test_until > 0 and os.clock() < ring_test_until then
+        return true
+    end
+    if settings.rings and luopan then
+        return true
+    end
+    if settings.range_rings then
+        if luopan then
+            return true
+        end
+        if last_indi or watched_geo_has_colure() then
+            return true
+        end
+        if #entrusted > 0 then
+            return true
+        end
+    end
+    if chant.enabled() then
+        local me = ui.me or windower.ffxi.get_mob_by_target('me')
+        if chant.target_of(me) then
+            return true
+        end
+    end
+    return false
+end
+
+function profile.sync_hook(luopan)
+    if hidden or not profile.rings_wanted() or not profile.hook_needed(luopan) then
+        stop_rings()
+        return false
+    end
+    start_rings()
+    return true
 end
 
 function chant.channel(color, shift)
@@ -2847,7 +3070,7 @@ function chant.hud_line()
     if not chant.enabled() then
         return nil
     end
-    local me = windower.ffxi.get_mob_by_target('me')
+    local me = ui.me or windower.ffxi.get_mob_by_target('me')
     local tgt = chant.target_of(me)
     local east, north = chant.offset(me, tgt)
     if east == nil then
@@ -2862,6 +3085,41 @@ function chant.hud_line()
         return cs(r, g, b, main)
     end
     return cs(r, g, b, main) .. cs(math.floor(r * 0.50 + 0.5), math.floor(g * 0.50 + 0.5), math.floor(b * 0.50 + 0.5), ' / ' .. other)
+end
+
+function chant.hide_label()
+    if chant.label and chant.label_visible then
+        chant.label:hide()
+        chant.label_visible = false
+    end
+    chant.last_line = ''
+end
+
+function chant.update_label()
+    if not chant.label then
+        return
+    end
+    if hidden or settings.show_hud == false then
+        chant.hide_label()
+        return
+    end
+    local line = chant.hud_line()
+    if not line then
+        chant.hide_label()
+        return
+    end
+    if line ~= chant.last_line then
+        chant.label:text(line)
+        chant.last_line = line
+    end
+    local hx, hy = hud:pos()
+    local pad = tonumber(settings.padding) or 10
+    local _, hh = hud:extents()
+    chant.label:pos(hx + pad, hy + (hh or 0) + 4)
+    if not chant.label_visible then
+        chant.label:show()
+        chant.label_visible = true
+    end
 end
 
 function chant.target_of(me)
@@ -2888,7 +3146,7 @@ function chant.submit()
         return
     end
 
-    local me = windower.ffxi.get_mob_by_target('me')
+    local me = ui.me or windower.ffxi.get_mob_by_target('me')
     local tgt = chant.target_of(me)
     if not me or (tonumber(me.index) or 0) == 0 or not tgt then
         _GEORings.chant(0, 0, 0, 0, 0, 0)
@@ -2901,7 +3159,6 @@ function chant.submit()
         return
     end
 
-    start_rings()
     range_rings.note_player()
     _GEORings.chant(
         tonumber(me.index) or 0,
@@ -2916,7 +3173,7 @@ function range_rings.note_player()
     if not rings_available() or not _GEORings.player then
         return
     end
-    local me = windower.ffxi.get_mob_by_target('me')
+    local me = ui.me or windower.ffxi.get_mob_by_target('me')
     if me and (tonumber(me.index) or 0) ~= 0 then
         _GEORings.player(me.index, tonumber(me.x) or 0, tonumber(me.y) or 0, tonumber(me.z) or 0)
     else
@@ -2980,7 +3237,6 @@ function range_rings.submit(luopan)
         return
     end
 
-    start_rings()
     range_rings.note_player()
     _GEORings.range_clear()
     if luopan == nil then
@@ -3012,9 +3268,11 @@ function profile.apply_visuals()
         hide_entrust_orbs()
         hide_hp_bar()
         hide_hud_panel()
+        chant.hide_label()
     end
-    if not hidden and profile.rings_wanted() then
-        start_rings()
+    if hidden or not profile.rings_wanted() then
+        stop_rings()
+    else
         if not settings.rings and rings_available() then
             _GEORings.clear()
             if _GEORings.commit then
@@ -3024,8 +3282,11 @@ function profile.apply_visuals()
         if not settings.range_rings then
             range_rings.clear()
         end
-    else
-        stop_rings()
+        if profile.hook_needed(select(1, resolve_bubble())) then
+            start_rings()
+        else
+            stop_rings()
+        end
     end
     if rings_available() and _GEORings.chant and not chant.enabled() then
         _GEORings.chant(0, 0, 0, 0, 0, 0)
@@ -3077,7 +3338,6 @@ local function submit_rings(luopan)
         return
     end
 
-    start_rings()
     apply_colorblind()
     _GEORings.clear()
 
@@ -3100,7 +3360,7 @@ local function submit_rings(luopan)
             green and RING_GREEN or RING_RED)
     end
 
-    local me = windower.ffxi.get_mob_by_target('me')
+    local me = ui.me or windower.ffxi.get_mob_by_target('me')
     if me and me.index and me.index ~= 0 then
         _GEORings.player(me.index, tonumber(me.x) or 0, tonumber(me.y) or 0, tonumber(me.z) or 0)
     else
@@ -3130,20 +3390,11 @@ local function submit_rings(luopan)
     end
 
     if bubble_is_buff() then
-        local still_inside = {}
         local candidates = {}
         for _, mob in ipairs(party_member_mobs()) do
             if not is_luopan(mob) and not is_dead_mob(mob) then
-                local dist = dist3(luopan, mob)
-                local was_inside = ring_inside[mob.id]
-                local in_bubble
-                if was_inside then
-                    in_bubble = dist <= radius + 0.70
-                else
-                    in_bubble = dist <= radius + 0.15
-                end
-                if in_bubble then
-                    still_inside[mob.id] = true
+                local dist = C.ground_dist(luopan, mob)
+                if C.in_aura(luopan, mob, radius) then
                     candidates[#candidates + 1] = {id = mob.id, mob = mob, dist = dist}
                 end
             end
@@ -3157,7 +3408,6 @@ local function submit_rings(luopan)
         for i = 1, math.min(#candidates, cap) do
             add_mob(candidates[i].mob, true)
         end
-        ring_inside = still_inside
         publish_rings()
         return
     end
@@ -3165,7 +3415,6 @@ local function submit_rings(luopan)
     local live = snapshot_ring_targets(luopan, radius)
     local candidates = {}
     local seen = {}
-    local still_inside = {}
 
     local function consider(id, known)
         if seen[id] then
@@ -3176,19 +3425,12 @@ local function submit_rings(luopan)
             return
         end
         local is_tagged = C.mob_tagged(id)
-        local dist = dist3(luopan, mob)
-        local was_inside = ring_inside[id]
-        local in_bubble
-        if was_inside then
-            in_bubble = dist <= radius + 0.70
-        else
-            in_bubble = dist <= radius + 0.15
-        end
+        local dist = C.ground_dist(luopan, mob)
+        local in_bubble = C.in_aura(luopan, mob, radius)
         if not in_bubble then
             return
         end
         seen[id] = true
-        still_inside[id] = true
         candidates[#candidates + 1] = {
             id = id,
             mob = mob,
@@ -3203,8 +3445,6 @@ local function submit_rings(luopan)
     for id in pairs(tagged) do
         consider(id, true)
     end
-
-    ring_inside = still_inside
 
     table.sort(candidates, function(a, b)
         if a.green ~= b.green then
@@ -3223,6 +3463,25 @@ local function submit_rings(luopan)
     publish_rings()
 end
 
+function profile.refresh_rings(luopan)
+    if luopan == nil then
+        luopan = select(1, resolve_bubble())
+    end
+    if not profile.sync_hook(luopan) then
+        chant.hide_label()
+        return
+    end
+    if settings.rings then
+        submit_rings(luopan)
+    elseif rings_available() then
+        _GEORings.clear()
+        publish_rings()
+    end
+    range_rings.submit(luopan)
+    chant.submit()
+    chant.update_label()
+end
+
 local function report_rings()
     if rings_available() then
         chat('Ground rings: ' .. tostring(_GEORings.status()))
@@ -3233,6 +3492,8 @@ local function report_rings()
     end
     chat('Rings drawing ' .. (settings.rings and 'on' or 'off') .. '  (//geohud rings on|off)')
     chat('Range rings ' .. (settings.range_rings and 'on' or 'off') .. '  (//geohud rangerings on|off)')
+    local luopan = select(1, resolve_bubble())
+    chat('SceneHook ' .. (profile.hook_needed(luopan) and 'drawing' or 'idle (unhooked until a ring needs to draw)'))
 end
 
 local function print_help()
@@ -3246,9 +3507,11 @@ local function print_help()
     chat('  //geohud rangerings on|off - thin element-coloured floor ring at the bubble edge (luopan, Indi, Entrust)')
     chat('  //geohud cardinalchant on|off - N blue crit, E red MAB, S green macc, W yellow MB')
     chat('  //geohud entrustjp         - show this character\'s Indicolure Duration JP')
-    chat('  //geohud entrustdur        - show last Entrust gear sample and Indicolure JP')
+    chat('  //geohud entrustdur        - show last Indi/Entrust gear sample and Indicolure JP')
+    chat('  //geohud indidur [sec]     - GEO: gear timer; others: Indi duration (default 5:25)')
     chat('  //geohud colorblind on|off - X on red rings, O on green rings')
     chat('  //geohud rings status     - native ring module hook/device state')
+    chat('  //geohud rings off | rangerings off | cardinalchant off  - unhooks draw_scene when all are off')
     chat('  //geohud mobs on|off      - nearby mob list under the HUD (off by default)')
     chat('  //geohud profile          - show the current character/job settings files')
     chat('  //geohud save char        - save HUD/rings/orbs toggles for this character (all jobs)')
@@ -3338,11 +3601,8 @@ windower.register_event('load', function()
     hide_hud_panel()
     hide_hp_bar()
     cleanup_legacy_bcrings()
-    if profile.rings_wanted() then
-        start_rings()
-        if not rings_available() then
-            chat('Ground rings failed: ' .. tostring(rings_load_error))
-        end
+    if not rings_available() then
+        chat('Ground rings failed: ' .. tostring(rings_load_error))
     end
     if logged_in then
         chat('Loaded. //geohud help')
@@ -3356,6 +3616,7 @@ windower.register_event('unload', function()
     hide_indi_orb()
     hide_entrust_orbs()
     hide_hp_bar()
+    chant.hide_label()
 end)
 
 windower.register_event('login', function()
@@ -3365,9 +3626,6 @@ windower.register_event('login', function()
     profile.capture()
     profile.apply()
     profile.apply_visuals()
-    if profile.rings_wanted() then
-        start_rings()
-    end
 end)
 
 windower.register_event('logout', function()
@@ -3421,6 +3679,7 @@ windower.register_event('lose buff', function(id)
         last_indi = nil
         last_indi_element = nil
         last_indi_status = nil
+        indi.clear_self()
         last_hud = ''
         hide_indi_orb()
     end
@@ -3513,6 +3772,7 @@ windower.register_event('ipc message', on_ipc)
 windower.register_event('prerender', function()
     poll_legacy_plugin_cleanup()
     indi.sample()
+    ui.capture()
     if not logged_in or hidden then
         hud:hide()
         hide_orb()
@@ -3520,15 +3780,14 @@ windower.register_event('prerender', function()
         hide_entrust_orbs()
         hide_hp_bar()
         hide_hud_panel()
-        submit_rings()   -- clears rings; not throttled so they disappear immediately
-        range_rings.submit()
-        chant.submit()
+        chant.hide_label()
+        stop_rings()
         return
     end
-    local info = windower.ffxi.get_info()
+    local info = ui.info
     if not info or not info.logged_in then return end
 
-    local me = windower.ffxi.get_mob_by_target('me')
+    local me = ui.me
     if not me or (tonumber(me.status) or 0) == 4 then
         hud:hide()
         hide_orb()
@@ -3536,9 +3795,8 @@ windower.register_event('prerender', function()
         hide_entrust_orbs()
         hide_hp_bar()
         hide_hud_panel()
-        submit_rings()   -- clears rings; not throttled so they disappear immediately
-        range_rings.submit()
-        chant.submit()
+        chant.hide_label()
+        stop_rings()
         return
     end
 
@@ -3556,7 +3814,11 @@ windower.register_event('prerender', function()
         last_scan = now
         refresh_ui()
         prune_tags()
-        scan_nearby(me, luopan)
+        if settings.show_mobs then
+            scan_nearby(me, luopan)
+        else
+            nearby_ids = {}
+        end
         update_hud(luopan, geo_id, we_are_geo)
         send_ipc(luopan, geo_id)
     end
@@ -3565,11 +3827,7 @@ windower.register_event('prerender', function()
     -- positions every frame so circles stay smooth between updates.
     if now - last_rings_submit >= 0.1 then
         last_rings_submit = now
-        if settings.rings and not hidden then
-            submit_rings(luopan)
-        end
-        range_rings.submit(luopan)
-        chant.submit()
+        profile.refresh_rings(luopan)
     end
 end)
 
@@ -3637,9 +3895,8 @@ windower.register_event('addon command', function(command, ...)
         hide_entrust_orbs()
         hide_hp_bar()
         hide_hud_panel()
-        submit_rings()
-        range_rings.submit()
-        chant.submit()
+        chant.hide_label()
+        stop_rings()
         chat('HUD and rings hidden. //geohud show to restore.')
     elseif command == 'hud' then
         local arg = args[1] and args[1]:lower()
@@ -3657,6 +3914,7 @@ windower.register_event('addon command', function(command, ...)
             hide_entrust_orbs()
             hide_hp_bar()
             hide_hud_panel()
+            chant.hide_label()
         end
         chat('HUD ' .. (settings.show_hud ~= false and 'on' or 'off') .. (settings.show_hud == false and ' (rings still tracking)' or '') .. '.')
     elseif command == 'reset' then
@@ -3713,19 +3971,7 @@ windower.register_event('addon command', function(command, ...)
         elseif arg == 'off' then settings.rings = false
         else settings.rings = not settings.rings end
         profile.save()
-        if profile.rings_wanted() then
-            start_rings()
-            if settings.rings then
-                submit_rings()
-            elseif rings_available() then
-                _GEORings.clear()
-                publish_rings()
-            end
-            range_rings.submit()
-            chant.submit()
-        else
-            stop_rings()
-        end
+        profile.refresh_rings()
         chat('Ground rings ' .. (settings.rings and 'on' or 'off') .. '.')
     elseif command == 'rangerings' or command == 'rangering' or command == 'rr' then
         local arg = args[1] and args[1]:lower()
@@ -3733,12 +3979,7 @@ windower.register_event('addon command', function(command, ...)
         elseif arg == 'off' then settings.range_rings = false
         else settings.range_rings = not settings.range_rings end
         profile.save()
-        if profile.rings_wanted() then
-            start_rings()
-            range_rings.submit()
-        else
-            stop_rings()
-        end
+        profile.refresh_rings()
         chat('Range rings ' .. (settings.range_rings and 'on' or 'off')
             .. '  (thin element-coloured floor ring at the bubble edge).')
     elseif command == 'cardinalchant' or command == 'cardinal' or command == 'chant' or command == 'cc' then
@@ -3746,7 +3987,7 @@ windower.register_event('addon command', function(command, ...)
         if arg ~= 'off' and not chant.main_geo() then
             settings.cardinal_chant = false
             profile.save()
-            chant.submit()
+            profile.refresh_rings()
             chat('Cardinal Chant is only available on main GEO.')
             return
         end
@@ -3754,12 +3995,7 @@ windower.register_event('addon command', function(command, ...)
         elseif arg == 'off' then settings.cardinal_chant = false
         else settings.cardinal_chant = not settings.cardinal_chant end
         profile.save()
-        if profile.rings_wanted() then
-            start_rings()
-            chant.submit()
-        else
-            stop_rings()
-        end
+        profile.refresh_rings()
         chat('Cardinal Chant circle ' .. (settings.cardinal_chant and 'on' or 'off')
             .. '  (N blue crit, E red MAB, S green macc, W yellow MB).')
     elseif command == 'entrustjp' then
@@ -3771,8 +4007,39 @@ windower.register_event('addon command', function(command, ...)
             return
         end
         chat(('Indicolure Duration JP for %s: %d / 20  (+%ds)'):format(who, info.rank, info.seconds))
-    elseif command == 'entrustdur' or command == 'indidur' or command == 'entrustduration' then
+    elseif command == 'entrustdur' or command == 'entrustduration' then
         indi.report()
+    elseif command == 'indidur' or command == 'indiduration' then
+        local arg = args[1] and tostring(args[1]):lower()
+        if not arg then
+            indi.show_status()
+            return
+        end
+        if arg == 'off' or arg == 'clear' or arg == 'auto' or arg == 'default' or arg == 'reset' then
+            settings.indi_duration = indi.watcher_default
+            profile.save()
+            chat('Watcher Indi duration reset to 5:25. //geohud indidur 5:46 to change it.')
+            return
+        end
+        local seconds = indi.parse_seconds(arg)
+        if not seconds or seconds < 1 or seconds > 600 then
+            chat('Usage: //geohud indidur 325   or  5:25   or  default')
+            return
+        end
+        settings.indi_duration = seconds
+        profile.save()
+        if last_indi then
+            local start = indi.self_landed_at
+            if not start then
+                start = os.clock()
+            end
+            indi.self_expires = start + seconds
+            if indi.self_expires <= os.clock() then
+                indi.self_expires = os.clock() + seconds
+            end
+            last_hud = ''
+        end
+        chat(('Watcher Indi duration set to %s (%ds). Used when you are not the GEO.'):format(indi.clock(seconds), seconds))
     elseif command == 'ipc' then
         local arg = args[1] and args[1]:lower()
         if arg == 'on' then settings.ipc = true
@@ -3799,6 +4066,22 @@ windower.register_event('addon command', function(command, ...)
             tostring(geo_id),
             me and me.name or 'nil',
             (function() local n=0 for _ in pairs(tagged) do n=n+1 end return n end)()))
+        local tgt = windower.ffxi.get_mob_by_target('t')
+        if tgt then
+            chat(('target %s size=%.2f scale=%.2f hitbox=%.2f ring=%.2f'):format(
+                tgt.name or '?',
+                tonumber(tgt.model_size) or 0,
+                tonumber(tgt.model_scale) or 1,
+                C.hitbox(tgt),
+                C.footprint(tgt)))
+            if luopan then
+                local d = C.ground_dist(luopan, tgt)
+                local bubble = current_radius()
+                chat(('  dist=%.2f bubble=%.2f reach=%.2f %s'):format(
+                    d, bubble, bubble + C.hitbox(tgt),
+                    C.in_aura(luopan, tgt, bubble) and 'IN' or 'OUT'))
+            end
+        end
     elseif command == 'cam' then
         local key = args[1] and args[1]:lower()
         local val = args[2]

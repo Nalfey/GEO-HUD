@@ -37,11 +37,14 @@ GEO-HUD and TargetRing can run together, in any load order, and either one can b
 
 If you still have GEO-HUD 1.9.x or TargetRing 2.x loaded in this client session, restart FFXI once. Those builds patch `draw_scene` themselves, and SceneHook will not find the original prologue until the process is fresh.
 
-## Entrust duration
+## Indi / Entrust duration
 
-The ENTRUST line on **your** HUD uses a timer for Indi spells you cast on someone else. That is what hides the bubble on a Trust: party buff packets do not reliably drop Colure Active on NPCs.
+The **INDI** and **ENTRUST** lines on **your** HUD use a timer when you are the Geomancer who cast the spell. Same midcast sample for both: Bagua Pants, Azimuth Gaiters, cape, and club. That is what hides the Entrust bubble on a Trust (party buff packets do not reliably drop Colure Active on NPCs) and what puts a countdown next to your own Indi.
 
-This is **not** something other people in the party configure. They cannot see your midcast set. If they run GEO-HUD while watching you, they still use Colure Active on players and will not get a reliable Trust timer.
+Other people in the party cannot see your GearSwap midcast. If they run GEO-HUD while watching you:
+
+* Same PC (IPC on): they receive your remaining Indi time automatically.
+* Different PC: countdown defaults to **5:25**. Change it with `//geohud indidur 346` (or `5:46`); `//geohud indidur default` restores 5:25.
 
 The formula matches [BG Wiki Indicolure](https://www.bg-wiki.com/ffxi/Category:Geomancy#Indicolure) and the Compendium example (~346s with Pants +3, Gaiters +3, 40s JP, Gada 8% + Lifestream 20%):
 
@@ -53,7 +56,7 @@ Job points are **+2s each, 20 cap = 40s**, added *before* the percent multiply.
 
 GEO-HUD does **not** talk to GearSwap. It follows outgoing equip packets (single-slot **0x050** and GearSwap’s bulk **0x051**), looks those items up in your bags, and keeps the **best** duration it sees. The countdown starts when the spell **lands**. It does **not** trust Windower’s “currently equipped” table at land time — that is often still Fast Cast or aftercast idle.
 
-Indicolure Duration job points are read from your character (`job_points.geo`, +2s per rank, cap 40s). Gear is still sampled while you cast. `//geohud entrustjp` shows the current rank and seconds. `//geohud entrustdur` shows the last gear read.
+Indicolure Duration job points are read from your character (`job_points.geo`, +2s per rank, cap 40s). Gear is still sampled while you cast. `//geohud entrustjp` shows the current rank and seconds. `//geohud entrustdur` shows the last gear read. `//geohud indidur` shows the live Indi timer, or sets a watcher duration.
 
 If no duration gear is seen during the cast (very short Fast Cast, inventory not ready), the timer is **180 + JP** so the bubble still goes away instead of hanging. That fallback is about **80s too short** vs a typical midcast set — if the HUD dies early, run `//geohud entrustdur` right after the cast; `0 flat, 0%` means the snapshot missed midcast.
 
@@ -75,6 +78,35 @@ Back is one cape. Club is Solstice or Gada, not both — whichever is actually o
 Special thanks to Broguypal for sharing his [TargetRing](https://github.com/Broguypal/Addons/tree/main/TargetRing) code.
 
 
+
+### v2.1.0
+* Tuned PC hitbox constant to 0.40' based on in-game Mithra testing (buff consistently dropped at ~6.40' on a 6' bubble). Previously used 0.50' (race-average estimate), which kept the ring green past the actual buff drop point.
+
+### v2.0.9
+* Removed all in-range hysteresis. Every ring (party and enemy alike) now has a sharp cut-off: it disappears the moment the mob's collision edge crosses outside the bubble radius. No more "still green but no longer buffed" situations.
+
+### v2.0.8
+* In-range checks now match how the game actually measures the Geo aura. The effective radius is `bubble + hitbox`: for enemies `model_size × model_scale` (the client collision value), for party members a race-average 0.5' (Hume/Elvaan/Mithra; Galka is ~0.2' wider, Tarutaru ~0.15' narrower).
+
+### v2.0.7
+* Aura in-range uses Windower `model_size × model_scale` as the collision radius. The compressed foot-ring size is only for drawing tag rings, so large dragons stay ACTIVE while their body is still in the bubble.
+
+### v2.0.6
+* In-range checks use the mob's footprint (hitbox edge), not the model origin, so large targets keep their ring/HUD status while the bubble still affects them.
+
+### v2.0.5
+* The INDI line now has a countdown using the same gear/JP sample as Entrust when you are the Geomancer.
+
+* Party members who are not main GEO get an Indi countdown (default **5:25**). `//geohud indidur` changes it. Same-PC IPC shares remaining time from the GEO automatically.
+
+### v2.0.4
+* SceneHook only installs while a ring actually needs to draw. Town / no luopan / no Indi / no Cardinal Chant target unhooks `draw_scene` instead of leaving an empty callback on every frame.
+
+* Nearby mob scans (`get_mob_array`) run only when the mob list is on (`//geohud mobs on`).
+
+* Cardinal Chant bearing is a separate unstroked label, so tabbing targets no longer rebuilds the main HUD text.
+
+* Isolation: `//geohud rangerings off`, `//geohud rings off`, and `//geohud cardinalchant off` all unhook when nothing remains to draw. `//geohud hud off` keeps rings. `//geohud rings status` reports whether SceneHook is idle or drawing.
 
 ### v2.0.3
 * Indicolure Duration job points are read from your character. `//geohud entrustjp` shows the current rank and seconds.
