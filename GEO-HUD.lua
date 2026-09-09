@@ -28,7 +28,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 _addon.name = 'GEO-HUD'
 _addon.author = 'Nalfey'
-_addon.version = '2.1.0'
+_addon.version = '2.1.1'
 _addon.commands = {'geohud', 'gh'}
 
 require('tables')
@@ -2342,6 +2342,41 @@ local function scan_nearby(me, luopan)
     end
 end
 
+-- Same set the ground rings use: scanned enemies plus tagged ids, de-duped.
+-- nearby_ids is empty when the HUD mob list is off, so the potency line
+-- must not depend on show_mobs.
+function C.count_enemies_in_aura(luopan, radius)
+    local in_range, tagged_in = 0, 0
+    if not luopan then
+        return 0, 0
+    end
+    local seen = {}
+    local function consider(id)
+        if not id or seen[id] then
+            return
+        end
+        seen[id] = true
+        local mob = windower.ffxi.get_mob_by_id(id)
+        if not mob or is_luopan(mob) or is_dead_mob(mob) then
+            return
+        end
+        if not C.in_aura(luopan, mob, radius) then
+            return
+        end
+        in_range = in_range + 1
+        if C.mob_tagged(id) then
+            tagged_in = tagged_in + 1
+        end
+    end
+    for i = 1, #nearby_ids do
+        consider(nearby_ids[i])
+    end
+    for id in pairs(tagged) do
+        consider(id)
+    end
+    return in_range, tagged_in
+end
+
 local function hide_orb()
     if orb_glow_visible then
         orb_glow:hide()
@@ -2621,19 +2656,10 @@ local function update_hud(luopan, geo_id, we_are_geo)
             else potency_color = {255, 210, 70} end
         end
     else
-        for id in pairs(tagged) do
+        for _ in pairs(tagged) do
             tagged_total = tagged_total + 1
-            local mob = windower.ffxi.get_mob_by_id(id)
-            if mob and luopan and C.in_aura(luopan, mob, radius) then
-                tagged_in = tagged_in + 1
-            end
         end
-        for i = 1, #nearby_ids do
-            local mob = windower.ffxi.get_mob_by_id(nearby_ids[i])
-            if mob and luopan and C.in_aura(luopan, mob, radius) then
-                in_range = in_range + 1
-            end
-        end
+        in_range, tagged_in = C.count_enemies_in_aura(luopan, radius)
         if C.auto_tagged() then
             tagged_in = in_range
             tagged_total = math.max(tagged_total, in_range)
@@ -3814,7 +3840,9 @@ windower.register_event('prerender', function()
         last_scan = now
         refresh_ui()
         prune_tags()
-        if settings.show_mobs then
+        -- Scan whenever a luopan is up so the in-range count (and untagged
+        -- red rings) work on non-GEO jobs, where show_mobs is often off.
+        if settings.show_mobs or luopan then
             scan_nearby(me, luopan)
         else
             nearby_ids = {}

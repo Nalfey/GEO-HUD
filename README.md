@@ -79,6 +79,9 @@ Special thanks to Broguypal for sharing his [TargetRing](https://github.com/Brog
 
 
 
+### v2.1.1
+* Party members not on GEO now get the correct "X/Y in range tagged" count. That line no longer depends on the nearby-mob list (`show_mobs`), which is off by default on other jobs.
+
 ### v2.1.0
 * Tuned PC hitbox constant to 0.40' based on in-game Mithra testing (buff consistently dropped at ~6.40' on a 6' bubble). Previously used 0.50' (race-average estimate), which kept the ring green past the actual buff drop point.
 
