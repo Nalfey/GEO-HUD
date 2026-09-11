@@ -79,6 +79,9 @@ Special thanks to Broguypal for sharing his [TargetRing](https://github.com/Brog
 
 
 
+### v2.1.2
+* Hate tags fix. Cure/buff greens a mob only if that person (or the GEO) has already acted on it. Getting punched does not put anyone on the list.
+
 ### v2.1.1
 * Party members not on GEO now get the correct "X/Y in range tagged" count. That line no longer depends on the nearby-mob list (`show_mobs`), which is off by default on other jobs.
 

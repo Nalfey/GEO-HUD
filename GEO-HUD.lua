@@ -28,7 +28,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 _addon.name = 'GEO-HUD'
 _addon.author = 'Nalfey'
-_addon.version = '2.1.1'
+_addon.version = '2.1.2'
 _addon.commands = {'geohud', 'gh'}
 
 require('tables')
@@ -338,8 +338,8 @@ local spells = {
     curaga = S{},
 }
 
-local tagged = {}          -- [mob_id] = os.clock()
-local party_hate = {}      -- [ally_id] = { [mob_id] = true }  mobs that already have that ally on hate
+local tagged = {}          -- [mob_id] = os.clock()  GEO is on this mob's enmity list
+local party_hate = {}      -- [ally_id] = { [mob_id] = true }  mobs that ally has tagged (acted on)
 local missing_since = {}   -- [mob_id] = os.clock() when the entity last disappeared
 local apparently_dead = {} -- [mob_id] = os.clock() of first hpp==0 / dead status
 local GONE_GRACE = 8
@@ -2031,6 +2031,16 @@ local function note_hate(ally_id, mob_id)
     list[mob_id] = true
 end
 
+-- Supporting (Cure/buff) someone already on a mob's list puts the caster on it.
+local function copy_hate(from_id, to_id)
+    if not from_id or not to_id or from_id == to_id then return end
+    local list = party_hate[from_id]
+    if not list then return end
+    for mob_id in pairs(list) do
+        note_hate(to_id, mob_id)
+    end
+end
+
 local function tag_from_ally_hate(ally_id)
     local list = party_hate[ally_id]
     if not list then return end
@@ -2049,25 +2059,22 @@ local function tag_allies_near(origin, radius)
     end
 end
 
--- Remember which mobs already have a given party member on their hate list
--- (mob hits them, or they hit the mob). Used so Cure only tags those mobs.
+-- FFXI enmity list, not aggro. Getting hit does not put you on the list.
+-- You join by acting on the mob, or by curing/buffing someone already on it.
+-- https://www.bg-wiki.com/ffxi/Enmity (supertanking) and Gamer Escape Aggro.
 local function record_party_hate(act)
     if not act or not act.targets then return end
     local allies = party_mobs()
     local actor_id = act.actor_id
-    if not actor_id then return end
-
-    local actor_is_ally = allies[actor_id] ~= nil
-    local actor_mob = windower.ffxi.get_mob_by_id(actor_id)
-    local actor_is_enemy = actor_mob and is_enemy(actor_mob)
+    if not actor_id or not allies[actor_id] then return end
 
     for i = 1, act.target_count or #act.targets do
         local target = act.targets[i]
         local tid = target and target.id
         if tid then
-            if actor_is_enemy and allies[tid] then
-                note_hate(tid, actor_id)
-            elseif actor_is_ally then
+            if allies[tid] then
+                copy_hate(tid, actor_id)
+            else
                 local tmob = windower.ffxi.get_mob_by_id(tid)
                 if tmob and is_enemy(tmob) then
                     note_hate(actor_id, tid)
@@ -2142,8 +2149,9 @@ local function apply_action_tags(act, geo_id)
                 if mob and is_enemy(mob) then
                     -- Spell / melee / JA directly on the enemy → GEO is on that hate list.
                     tag_mob(target.id)
-                elseif is_cure and settings.cure_enmity and allies[target.id] then
-                    -- Cure a member who already has enmity vs a mob → GEO joins that mob's list.
+                elseif settings.cure_enmity and allies[target.id] then
+                    -- Cure or buff a member who already tagged mobs → GEO joins those lists.
+                    -- Incoming hits do not count; the member must have acted on the mob.
                     tag_from_ally_hate(target.id)
                 end
             end
@@ -2173,19 +2181,7 @@ local function apply_action_tags(act, geo_id)
         return
     end
 
-    -- Enemy acting on the Geomancer generates enmity (same as the GEO hitting them).
-    if not act.targets then return end
-    local hit_geo = false
-    for i = 1, act.target_count or #act.targets do
-        local target = act.targets[i]
-        if target and target.id == geo_id then
-            hit_geo = true
-            break
-        end
-    end
-    if hit_geo then
-        tag_mob(act.actor_id)
-    end
+    -- Getting punched does not put GEO on the enmity list (supertanking).
 end
 
 -- ── HUD ────────────────────────────────────────────────────────────────────
